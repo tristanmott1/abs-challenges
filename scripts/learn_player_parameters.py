@@ -9,6 +9,7 @@ import pymc.sampling.jax as pmjax
 import pytensor.tensor as pt
 from matplotlib import pyplot as plt
 from matplotlib.colors import TwoSlopeNorm
+from matplotlib.ticker import PercentFormatter
 from scipy.special import expit, ndtr
 from scipy.stats import rankdata
 from sklearn.metrics import brier_score_loss, log_loss
@@ -184,6 +185,19 @@ def population_moments(mean_draws, sd_draws, grid):
   variance_indices = np.maximum(np.sum(indices**2 * weights, axis=2) - mean_indices**2, 0)
   step = (grid[-1] - grid[0]) / (len(grid) - 1)
   return np.mean(grid[0] + step * mean_indices), np.mean(abs(step) * np.sqrt(variance_indices))
+
+
+# Calculate exact predictive interval for a group of probabilities
+def get_calibration_interval(probs, confidence):
+  distribution = np.array([1.0])
+  for p in probs:
+    distribution = np.convolve(distribution, [1 - p, p])
+  cdf = np.cumsum(distribution)
+  cdf[-1] = 1
+  tail = (1 - confidence) / 2
+  lower = np.searchsorted(cdf, tail) / len(probs)
+  upper = np.searchsorted(cdf, 1 - tail) / len(probs)
+  return lower, upper
 
 
 # Calculate posterior parameter summaries for each role
@@ -472,6 +486,100 @@ if __name__ == "__main__":
     print(f"  Log loss improvement: {100 * (baseline_loss - model['log_loss']) / baseline_loss:.1f}%")
     print(f"  Baseline Brier score: {baseline_brier:.4f}")
     print(f"  Bayesian Brier score: {model['brier_score']:.4f}")
+
+  # Define calibration parameters
+  GROUP_SIZE = 100
+  CONFIDENCE = 0.95
+  BATCH_SIZE = 10000
+  # Calculate training predictions using the fitted posterior
+  training_rows = []
+  for role, trace in [("batter", batter_trace), ("catcher", catcher_trace)]:
+    data = learning_data[role]
+    train = data["train"]
+    predictions = np.zeros(len(train["y"]))
+    # Process training observations in batches
+    for start in range(0, len(predictions), BATCH_SIZE):
+      end = min(start + BATCH_SIZE, len(predictions))
+      batch = {key: values[start:end] for key, values in train.items()}
+      batch_data = {**data, "test": batch}
+      predictions[start:end] = predict_player_parameters(batch_data, trace, ROUNDING_SD, PREDICTION_DRAWS)
+    training_rows.append(pd.DataFrame({
+      "challenge_role": role,
+      "is_challenge": train["y"],
+      "predicted_challenge_prob": predictions
+    }))
+    print(f"{role.title()}: calculated {len(predictions):,} training predictions")
+  # Combine training and test predictions
+  calibration_dfs = {
+    "training": pd.concat(training_rows, ignore_index=True),
+    "test": pd.concat(validation_rows, ignore_index=True)
+  }
+  # Calculate calibration statistics
+  calibration_results = {}
+  for split, calibration_df in calibration_dfs.items():
+    calibration_results[split] = {}
+    for role in ["batter", "catcher"]:
+      # Sort observations by predicted challenge probability
+      sub = calibration_df[calibration_df["challenge_role"] == role].sort_values("predicted_challenge_prob")
+      preds = sub["predicted_challenge_prob"].to_numpy()
+      actuals = sub["is_challenge"].to_numpy()
+      # Divide observations into approximately equal-sized groups
+      numgroups = max(1, round(len(preds) / GROUP_SIZE))
+      groups = np.array_split(np.arange(len(preds)), numgroups)
+      predicted, actual, lower_confidence, upper_confidence = [], [], [], []
+      for rows in groups:
+        group_preds = preds[rows]
+        group_actuals = actuals[rows]
+        predicted.append(group_preds.mean())
+        actual.append(group_actuals.mean())
+        lower, upper = get_calibration_interval(group_preds, CONFIDENCE)
+        lower_confidence.append(lower)
+        upper_confidence.append(upper)
+      predicted = np.array(predicted)
+      actual = np.array(actual)
+      lower_confidence = np.array(lower_confidence)
+      upper_confidence = np.array(upper_confidence)
+      # Calculate percentage of groups within the predictive interval
+      pct_in_interval = int(np.round(100 * np.mean((actual >= lower_confidence) & (actual <= upper_confidence))))
+      calibration_results[split][role] = {
+        "predicted": predicted,
+        "actual": actual,
+        "lower": lower_confidence,
+        "upper": upper_confidence,
+        "pct_in_interval": pct_in_interval
+      }
+  # Define consistent axis limits across training and test figures
+  role_limits = {}
+  for role in ["batter", "catcher"]:
+    role_limits[role] = min(1, 1.05 * max(calibration_results[split][role][key].max() for split in ["training", "test"] for key in ["predicted", "actual", "upper"]))
+  # Plot training and test calibration
+  for split in ["training", "test"]:
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6), constrained_layout=True)
+    fig.suptitle(f"{split.title()} Challenge Probability Calibration", fontsize=16)
+    for role, ax in zip(["batter", "catcher"], axes):
+      results = calibration_results[split][role]
+      predicted = results["predicted"]
+      actual = results["actual"]
+      lower_confidence = results["lower"]
+      upper_confidence = results["upper"]
+      pct_in_interval = results["pct_in_interval"]
+      vmax = role_limits[role]
+      # Plot calibration
+      ax.fill_between(predicted, lower_confidence, upper_confidence, alpha=0.2, color="blue", zorder=1, label=f"{CONFIDENCE:.0%} Predictive Interval")
+      ax.plot([0, vmax], [0, vmax], "b-", zorder=2)
+      ax.plot(predicted, actual, "k.", zorder=3, alpha=0.7, markersize=5, label=f"~{GROUP_SIZE} Samples")
+      ax.set_xlabel("Predicted Challenge Rate")
+      ax.set_ylabel("Actual Challenge Rate")
+      ax.set_title(f"{role.title()}\n({pct_in_interval}% in Interval)")
+      ax.set_xlim(0, vmax)
+      ax.set_ylim(0, vmax)
+      ax.set_aspect("equal")
+      ax.xaxis.set_major_formatter(PercentFormatter(1))
+      ax.yaxis.set_major_formatter(PercentFormatter(1))
+      ax.legend(loc="upper left")
+    plt.savefig(f"{FILE_PATH}figures/{split}_challenge_calibration.png", dpi=300, bbox_inches="tight", facecolor="white")
+    plt.show()
+    plt.close()
 
   # Load player metadata and parameter grids
   with np.load(f"{FILE_PATH}distributions/player_parameters.npz", allow_pickle=True) as data:

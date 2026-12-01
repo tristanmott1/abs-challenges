@@ -386,7 +386,60 @@ if __name__ == "__main__":
       ax.set_ylim(1.5, 4)
       ax.set_aspect("equal")
       ax.set_title(f"Vision = {vision:g}\", Prior = {prior_weight:g}, P(Ball) = {posterior_ball_prob:.0f}%", fontsize=11)
-  plt.savefig(f"{FILE_PATH}figures/posteriors.png", dpi=300)
+  plt.savefig(f"{FILE_PATH}figures/batter_posteriors.png", dpi=300)
+  plt.show()
+  plt.close()
+
+  # Define posterior visualization parameters
+  PRIOR_WEIGHTS = [0, 0.5, 1]
+  VISION_ERRORS = [1.2, 1.6, 2.0]
+  PITCH_X = 0.9
+  PITCH_Z = 3.2
+  GAMMA = 0.2
+  # Convert pitch location to centered coordinates
+  pitch_x = PITCH_X
+  pitch_z = PITCH_Z - zone_center
+  # Calculate posterior distributions
+  posterior_grids = {}
+  posterior_strike_probs = {}
+  for prior_weight in PRIOR_WEIGHTS:
+    prior = (1 - prior_weight) * uniform_prior + prior_weight * empirical_priors["catcher"]
+    for vision in VISION_ERRORS:
+      std = vision / 12
+      likelihood = np.exp(-((X - pitch_x)**2 + (Z - pitch_z)**2) / (2 * std**2))
+      posterior = prior * likelihood
+      posterior /= posterior.sum()
+      posterior_grids[(prior_weight, vision)] = posterior / grid_step**2
+      posterior_strike_probs[(prior_weight, vision)] = 100 * np.sum(posterior * strike_mask)
+  # Plot posterior distributions
+  fig, axes = plt.subplots(3, 3, figsize=(12, 12), sharex=True, sharey=True, constrained_layout=True)
+  fig.suptitle("Catcher Posterior Given Called Ball Observation\n(with 95% confidence contours)", fontsize=16)
+  fig.supxlabel("Horizontal Location (ft)")
+  fig.supylabel("Vertical Location (ft)")
+  vmax = max(grid.max() for grid in posterior_grids.values())
+  norm = PowerNorm(gamma=GAMMA, vmin=0, vmax=vmax)
+  for i, prior_weight in enumerate(PRIOR_WEIGHTS):
+    for j, vision in enumerate(VISION_ERRORS):
+      ax = axes[i, j]
+      posterior_density = posterior_grids[(prior_weight, vision)]
+      posterior_strike_prob = posterior_strike_probs[(prior_weight, vision)]
+      im = ax.imshow(posterior_density, extent=[x_edges[0], x_edges[-1], z_edges[0] + zone_center, z_edges[-1] + zone_center],
+                     origin="lower", cmap="coolwarm", norm=norm)
+      # Calculate 95% highest-posterior-density contour
+      sorted_density = np.sort(posterior_density.ravel())[::-1]
+      cumulative_mass = np.cumsum(sorted_density * grid_step**2)
+      level_95 = sorted_density[np.searchsorted(cumulative_mass, 0.95)]
+      ax.contour(X, Z + zone_center, posterior_density, levels=[level_95], colors="k", linestyles="--", linewidths=1.5)
+      ax.plot([-zone_half_width, zone_half_width, zone_half_width, -zone_half_width, -zone_half_width],
+              [zone_center - zone_height / 2, zone_center - zone_height / 2,
+               zone_center + zone_height / 2, zone_center + zone_height / 2, zone_center - zone_height / 2],
+              "k", linewidth=1.5)
+      ax.plot(PITCH_X, PITCH_Z, "kx", markersize=11, markeredgewidth=2.5)
+      ax.set_xlim(-1, 1.6)
+      ax.set_ylim(1.5, 4)
+      ax.set_aspect("equal")
+      ax.set_title(f"Vision = {vision:g}\", Prior = {prior_weight:g}, P(Strike) = {posterior_strike_prob:.0f}%", fontsize=11)
+  plt.savefig(f"{FILE_PATH}figures/catcher_posteriors.png", dpi=300)
   plt.show()
   plt.close()
 
@@ -441,6 +494,61 @@ if __name__ == "__main__":
     ax.text(0.5, 1.01, f"Rate = {rate:.1f}%, Success = {int(np.round(success))}%",
             transform=ax.transAxes, ha="center", va="bottom", fontsize=10)
   fig.colorbar(im, ax=axes, shrink=0.92, label="Challenge Probability", ticks=np.linspace(0, 1, 6))
-  plt.savefig(f"{FILE_PATH}figures/challenge_probabilities.png", dpi=300)
+  plt.savefig(f"{FILE_PATH}figures/batter_challenge_probabilities.png", dpi=300)
+  plt.show()
+  plt.close()
+
+  # Define challenge probability visualization parameters
+  VISION_ERROR = 1.6
+  PRIOR_WEIGHT = 0.5
+  THRESHOLDS_PLOT = [0.2, 0.4, 0.6, 0.8]
+  GAMMA = 1
+  # Select called balls and their actual outcomes
+  called_balls = pbp_df[pbp_df["original_pitch_outcome"] == "ball"]
+  called_balls = called_balls.merge(called_df[["pitch_index", "possible_success"]], on="pitch_index", how="inner")
+  valid = np.isfinite(called_balls["plate_x"]) & np.isfinite(called_balls["plate_z"]) & np.isfinite(called_balls["zone_distance"])
+  called_balls = called_balls.loc[valid]
+  coords = [(called_balls["plate_z"].to_numpy() - zone_center + z_limit) / grid_step,
+            (called_balls["plate_x"].to_numpy() + x_limit) / grid_step]
+  successes = called_balls["possible_success"].to_numpy(dtype=float)
+  # Construct spatial prior and calculate posterior strike probabilities
+  prior = (1 - PRIOR_WEIGHT) * uniform_prior + PRIOR_WEIGHT * empirical_priors["catcher"]
+  std = VISION_ERROR / 12 / grid_step
+  denominator = gaussian_filter(prior, std, mode="constant", cval=0)
+  numerator = gaussian_filter(prior * strike_mask, std, mode="constant", cval=0)
+  strike_prob = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0)
+  # Calculate challenge probabilities and statistics for each threshold
+  challenge_grids = {}
+  challenge_stats = {}
+  for threshold in THRESHOLDS_PLOT:
+    challenge_mask = (strike_prob > threshold)
+    challenge_grids[threshold] = gaussian_filter(challenge_mask.astype(float), std, mode="constant", cval=0)
+    pitch_probs = map_coordinates(challenge_grids[threshold], coords, order=1, mode="constant", cval=0)
+    rate = 100 * pitch_probs.mean()
+    success = 100 * np.sum(pitch_probs * successes) / np.sum(pitch_probs)
+    challenge_stats[threshold] = (rate, success)
+  # Plot challenge probabilities
+  fig, axes = plt.subplots(2, 2, figsize=(9, 10), sharex=True, sharey=True, constrained_layout=True)
+  fig.suptitle(f"Catcher Challenge Probability for Called Ball Locations\n(Vision = {VISION_ERROR:g}\", Prior = {PRIOR_WEIGHT:g})", fontsize=16)
+  fig.supxlabel("Horizontal Location (ft)")
+  fig.supylabel("Vertical Location (ft)")
+  norm = PowerNorm(gamma=GAMMA, vmin=0, vmax=1)
+  for ax, threshold in zip(axes.flat, THRESHOLDS_PLOT):
+    im = ax.imshow(challenge_grids[threshold],
+                   extent=[x_edges[0], x_edges[-1], z_edges[0] + zone_center, z_edges[-1] + zone_center],
+                   origin="lower", cmap="coolwarm", norm=norm)
+    ax.plot([-zone_half_width, zone_half_width, zone_half_width, -zone_half_width, -zone_half_width],
+            [zone_center - zone_height / 2, zone_center - zone_height / 2,
+             zone_center + zone_height / 2, zone_center + zone_height / 2, zone_center - zone_height / 2],
+            "k", linewidth=1.5)
+    ax.set_xlim(-1.5, 1.5)
+    ax.set_ylim(zone_center - 1.75, zone_center + 1.75)
+    ax.set_aspect("equal")
+    rate, success = challenge_stats[threshold]
+    ax.set_title(f"{threshold:.0%} Challenge Threshold", fontsize=12, pad=20)
+    ax.text(0.5, 1.01, f"Rate = {rate:.1f}%, Success = {int(np.round(success))}%",
+            transform=ax.transAxes, ha="center", va="bottom", fontsize=10)
+  fig.colorbar(im, ax=axes, shrink=0.92, label="Challenge Probability", ticks=np.linspace(0, 1, 6))
+  plt.savefig(f"{FILE_PATH}figures/catcher_challenge_probabilities.png", dpi=300)
   plt.show()
   plt.close()
