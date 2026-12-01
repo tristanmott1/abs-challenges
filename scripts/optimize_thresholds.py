@@ -135,9 +135,10 @@ def solve_half_inning(win_values, next_pa_values, policy, catcher_player_transit
                 strikes = count % 3
                 best_value = -1.0
                 best_action = 0
+                min_action = 0 if challenges == 0 else 1
                 max_action = 0 if challenges == 0 else n_strategies
                 # Evaluate each available threshold strategy
-                for action in range(max_action + 1):
+                for action in range(min_action, max_action + 1):
                   action_value = 0.0
                   for outcome in range(11):
                     prob = pitch_transitions[action, count, outcome]

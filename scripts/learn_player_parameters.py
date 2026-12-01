@@ -13,6 +13,7 @@ from matplotlib.ticker import PercentFormatter
 from scipy.special import expit, ndtr
 from scipy.stats import rankdata
 from sklearn.metrics import brier_score_loss, log_loss
+from tqdm.auto import tqdm
 
 from config import (
   AGGRESSION_SDS, FILE_PATH, MIN_TEST_SAMPLES, N_CHAINS, N_SAMPLES,
@@ -26,13 +27,17 @@ def prepare_learning_data(df, n_visions, n_priors):
   indices = prob_lookup.get_indexer(df["pitch_index"])
   if np.any(indices < 0):
     raise ValueError("Some learning pitches are missing from challenge_probs.npz")
-  probs = np.zeros((len(df), n_visions, n_priors, len(thresholds)), dtype=np.float32)
-  probs[:, :, :, 1:] = prob_array[indices]
+  probs = prob_array[indices]
+  if probs.shape != (len(df), n_visions, n_priors, len(thresholds) - 1):
+    raise ValueError("Saved challenge probability dimensions do not match")
+  optimal = df["optimal_aggression"].to_numpy(dtype=float)
+  if np.any((optimal < 1) | (optimal >= len(thresholds))):
+    raise ValueError("Learning pitches must have an ordinary threshold strategy")
   return {"q": np.ascontiguousarray(probs),
           "y": df["is_challenge"].to_numpy(dtype=int),
           "player": df["player_idx"].to_numpy(dtype=int),
           "team": df["team_idx"].to_numpy(dtype=int),
-          "optimal": df["optimal_aggression"].to_numpy(dtype=float),
+          "optimal": optimal - 1,
           "count": df["count_idx"].to_numpy(dtype=int),
           "bases": df["bases_idx"].to_numpy(dtype=int),
           "outs": df["outs"].to_numpy(dtype=int),
@@ -47,6 +52,7 @@ def build_player_model(data, vision_hyper, prior_bounds, aggression_prior, round
   n_visions = train["q"].shape[1]
   n_priors = train["q"].shape[2]
   n_strategies = train["q"].shape[3]
+  midpoint = (n_strategies - 1) / 2
   prior_grid = data["prior_grid"]
   prior_lower = float(prior_bounds["lower"])
   prior_upper = float(prior_bounds["upper"])
@@ -63,6 +69,8 @@ def build_player_model(data, vision_hyper, prior_bounds, aggression_prior, round
     vision_sd_latent = pm.HalfNormal("vision_sd_latent", sigma=vision_hyper["sd_scale"])
     vision_raw = pm.Normal("vision_raw", mu=0, sigma=1, shape=n_players)
     vision_index = (n_visions - 1) * pm.math.sigmoid(vision_mean_latent + vision_sd_latent * vision_raw)
+    # Learn sensitivity to the optimal strategy
+    beta = pm.LogNormal("beta", mu=0, sigma=aggression_prior["beta"])
     # Learn league and state aggression adjustments
     league = pm.Normal("league", mu=0, sigma=aggression_prior["league"])
     count_raw = pm.Normal("count_raw", mu=0, sigma=aggression_prior["count"], shape=12)
@@ -82,7 +90,7 @@ def build_player_model(data, vision_hyper, prior_bounds, aggression_prior, round
     team_raw = pm.Normal("team_raw", mu=0, sigma=1, shape=n_teams)
     team_aggression = pm.Deterministic("team_aggression", team_sd * (team_raw - pt.mean(team_raw)))
     # Calculate pitch-level aggression
-    aggression = (train["optimal"] + league +
+    aggression = (midpoint + beta * (train["optimal"] - midpoint) + league +
                   count_aggression[train["count"]] +
                   bases_aggression[train["bases"]] +
                   outs_aggression[train["outs"]] +
@@ -126,8 +134,9 @@ def predict_player_parameters(data, trace, rounding_sd, n_draws=200):
   n_visions = len(data["vision_grid"])
   n_priors = len(data["prior_grid"])
   n_strategies = test["q"].shape[3]
+  midpoint = (n_strategies - 1) / 2
   names = ["vision_mean_latent", "vision_sd_latent", "vision_raw",
-           "prior_weight", "league", "count_aggression", "bases_aggression",
+           "prior_weight", "beta", "league", "count_aggression", "bases_aggression",
            "outs_aggression", "remaining_aggression",
            "player_aggression", "team_aggression"]
   samples = {name: np.asarray(posterior[name]).reshape((-1,) + posterior[name].shape[2:])
@@ -146,7 +155,7 @@ def predict_player_parameters(data, trace, rounding_sd, n_draws=200):
         samples["vision_mean_latent"][d] + samples["vision_sd_latent"][d] * samples["vision_raw"][d])
     prior_index = (n_priors - 1) * (samples["prior_weight"][d] - prior_grid[0]) / (prior_grid[-1] - prior_grid[0])
     # Calculate continuous aggression for each held-out pitch
-    aggression = (test["optimal"] + samples["league"][d] +
+    aggression = (midpoint + samples["beta"][d] * (test["optimal"] - midpoint) + samples["league"][d] +
                   samples["count_aggression"][d][test["count"]] +
                   samples["bases_aggression"][d][test["bases"]] +
                   samples["outs_aggression"][d][test["outs"]] +
@@ -200,6 +209,15 @@ def get_calibration_interval(probs, confidence):
   return lower, upper
 
 
+# Interpolate the precomputed mean threshold
+def get_effective_threshold(aggression):
+  index = np.clip((aggression - threshold_indices[0]) / threshold_step,
+                  0, len(threshold_values) - 1)
+  lower = np.minimum(index.astype(int), len(threshold_values) - 2)
+  weight = index - lower
+  return threshold_values[lower] + weight * (threshold_values[lower + 1] - threshold_values[lower])
+
+
 # Calculate posterior parameter summaries for each role
 def build_parameter_df(role):
   ids = learned[f"{role}_player_ids"].astype(int)
@@ -214,10 +232,42 @@ def build_parameter_df(role):
   # Convert vision indices to physical units
   vision_indices = (len(vision_grid) - 1) * expit(vision_mean + vision_sd * vision_raw)
   vision_draws = vision_grid[0] + (vision_grid[-1] - vision_grid[0]) * vision_indices / (len(vision_grid) - 1)
-  # Combine league and player aggression, excluding team and state effects
+  # Group the shared opportunity distribution for this role
+  columns = ["optimal_aggression", "count_idx", "bases_idx", "outs", "remaining_idx"]
+  opportunities = (learning_df.loc[learning_df["challenge_role"] == role]
+                   .groupby(columns).size().reset_index(name="n"))
+  optimal = opportunities["optimal_aggression"].to_numpy(dtype=int) - 1
+  if np.any((optimal < 0) | (optimal >= len(THRESHOLDS))):
+    raise ValueError("Aggression summaries require an ordinary threshold strategy")
+  weights = opportunities["n"].to_numpy(dtype=float)
+  weights /= weights.sum()
+  optimal_thresholds = THRESHOLDS[optimal]
+  count = opportunities["count_idx"].to_numpy(dtype=int)
+  bases = opportunities["bases_idx"].to_numpy(dtype=int)
+  outs = opportunities["outs"].to_numpy(dtype=int)
+  remaining = opportunities["remaining_idx"].to_numpy(dtype=int)
+  # Calculate league and state aggression for every posterior draw
+  beta = np.asarray(posterior["beta"]).reshape(-1, 1)
   league = np.asarray(posterior["league"]).reshape(-1, 1)
+  count_aggression = np.asarray(posterior["count_aggression"]).reshape(-1, 12)
+  bases_aggression = np.asarray(posterior["bases_aggression"]).reshape(-1, 8)
+  outs_aggression = np.asarray(posterior["outs_aggression"]).reshape(-1, 3)
+  remaining_aggression = np.asarray(posterior["remaining_aggression"]).reshape(-1, 2)
   player_aggression = np.asarray(posterior["player_aggression"]).reshape(-1, len(ids))
-  aggression_draws = aggression_step * (league + player_aggression)
+  midpoint = (len(THRESHOLDS) - 1) / 2
+  state_aggression = (midpoint + beta * (optimal[None, :] - midpoint) + league +
+                      count_aggression[:, count] + bases_aggression[:, bases] +
+                      outs_aggression[:, outs] + remaining_aggression[:, remaining])
+  # Save neutral-player threshold decreases for the league heatmaps
+  effective = get_effective_threshold(state_aggression)
+  opportunities["aggression"] = (100 * (optimal_thresholds[None, :] - effective)).mean(axis=0)
+  aggression_opportunities[role] = opportunities
+  # Average each player's threshold decrease over the same opportunities
+  aggression_draws = np.empty_like(player_aggression)
+  for i in tqdm(range(len(ids)), desc=f"{role.title()} aggression"):
+    effective = get_effective_threshold(state_aggression + player_aggression[:, i:i + 1])
+    aggression_draws[:, i] = 100 * (optimal_thresholds @ weights - effective @ weights)
+  aggression_samples[role] = aggression_draws
   # Calculate percentile ranks separately for every posterior draw
   vision_percentiles = 100 * (rankdata(-vision_draws, axis=1, method="average") - 1) / (len(ids) - 1)
   aggression_percentiles = 100 * (rankdata(aggression_draws, axis=1, method="average") - 1) / (len(ids) - 1)
@@ -376,6 +426,8 @@ if __name__ == "__main__":
     role_traces[role] = trace
     prior_samples = np.asarray(trace.posterior["prior_weight"])
     print(f"{role.title()} prior weight: {prior_samples.mean():.4f} ± {prior_samples.std():.4f}")
+    beta_samples = np.asarray(trace.posterior["beta"])
+    print(f"{role.title()} beta: {beta_samples.mean():.4f} ± {beta_samples.std():.4f}")
   batter_trace = role_traces["batter"]
   catcher_trace = role_traces["catcher"]
   print("Saved independent batter and catcher posterior distributions")
@@ -448,6 +500,8 @@ if __name__ == "__main__":
       "league_vision_latent_sd": vision_sd_draws.mean(),
       "player_aggression_population_sd": np.asarray(posterior["player_sd"]).mean(),
       "team_aggression_population_sd": np.asarray(posterior["team_sd"]).mean(),
+      "beta_mean": np.asarray(posterior["beta"]).mean(),
+      "beta_sd": np.asarray(posterior["beta"]).std(),
       "league_aggression": np.asarray(posterior["league"]).mean(),
       "count_aggression": np.asarray(posterior["count_aggression"]).mean(axis=(0, 1)),
       "bases_aggression": np.asarray(posterior["bases_aggression"]).mean(axis=(0, 1)),
@@ -585,7 +639,18 @@ if __name__ == "__main__":
   with np.load(f"{FILE_PATH}distributions/player_parameters.npz", allow_pickle=True) as data:
     learned = {key: data[key] for key in data.files}
   assert np.allclose(learned["thresholds"][1:], THRESHOLDS)
-  aggression_step = 100 * (THRESHOLDS[0] - THRESHOLDS[1])
+  aggression_samples = {}
+  aggression_opportunities = {}
+  # Precompute the mean threshold under Gaussian strategy smoothing
+  threshold_step = 0.001
+  rounding_sd = float(learned["rounding_sd"])
+  threshold_indices = np.arange(-8 * rounding_sd,
+                                len(THRESHOLDS) - 1 + 8 * rounding_sd + threshold_step / 2,
+                                threshold_step)
+  threshold_values = np.full_like(threshold_indices, THRESHOLDS[-1])
+  for k in range(len(THRESHOLDS) - 1):
+    cdf = ndtr((k + 0.5 - threshold_indices) / rounding_sd)
+    threshold_values += (THRESHOLDS[k] - THRESHOLDS[k + 1]) * cdf
   # Create batter and catcher dataframes
   batter_df = build_parameter_df("batter")
   catcher_df = build_parameter_df("catcher")
@@ -600,7 +665,6 @@ if __name__ == "__main__":
   with np.load(f"{FILE_PATH}distributions/player_parameters.npz", allow_pickle=True) as data:
     learned = {key: data[key] for key in data.files}
   assert np.allclose(learned["thresholds"][1:], THRESHOLDS)
-  aggression_step = 100 * (THRESHOLDS[0] - THRESHOLDS[1])
   visual_draws = {}
   plot_posteriors = {}
   role_colors = {"batter": "C0", "catcher": "C1"}
@@ -615,14 +679,12 @@ if __name__ == "__main__":
     vision_raw = np.asarray(posterior["vision_raw"]).reshape(-1, n_players)
     vision_index = (len(vision_grid) - 1) * expit(vision_mean + vision_sd * vision_raw)
     vision_draws = vision_grid[0] + (vision_grid[-1] - vision_grid[0]) * vision_index / (len(vision_grid) - 1)
-    league = np.asarray(posterior["league"]).reshape(-1, 1)
-    player_aggression = np.asarray(posterior["player_aggression"]).reshape(-1, n_players)
-    aggression_draws = aggression_step * (league + player_aggression)
+    aggression_draws = aggression_samples[role]
     visual_draws[role] = {"vision": vision_draws, "aggression": aggression_draws}
   # Define figure settings
   settings = {
     "vision": ("Vision Mean (inches)", "Vision SD (inches)"),
-    "aggression": ("Mean Threshold Decrease Relative to Optimal (percentage points)",
+    "aggression": ("Mean Threshold Decrease (percentage points)",
                    "Threshold Decrease SD (percentage points)")
   }
   # Plot player posterior means and standard deviations
@@ -679,25 +741,60 @@ if __name__ == "__main__":
   # Define labels
   base_labels = ["Empty", "1st", "2nd", "1st & 2nd", "3rd", "1st & 3rd", "2nd & 3rd", "Loaded"]
   count_labels = [f"{balls}-{strikes}" for balls in range(4) for strikes in range(3)]
-  aggression_step = 100 * (THRESHOLDS[0] - THRESHOLDS[1])
-  # Calculate total league aggression adjustments
+  # Load optimal policies for the current threshold grid
+  with np.load(f"{FILE_PATH}data/optimal_thresholds.npz") as data:
+    assert np.allclose(data["thresholds"][1:], THRESHOLDS)
+    policies = {f"{season}_{side}_{role}": data[f"{season}_{side}_{role}_policy"]
+                for season in ["regular", "playoffs"] for side in ["home", "away"]
+                for role in ["batter", "catcher"]}
+  # Average effective threshold decreases over shared game contexts
   league_state_grids = {}
   for role in ["batter", "catcher"]:
+    columns = ["season", "is_home", "inning_idx", "margin_idx"]
+    contexts = (learning_df.loc[learning_df["challenge_role"] == role]
+                .groupby(columns).size().reset_index(name="n"))
+    context_weights = contexts["n"].to_numpy(dtype=float)
+    context_weights /= context_weights.sum()
+    # Look up all displayed states for each observed game context
+    optimal = np.empty((len(contexts), 24, 12, 2), dtype=int)
+    for (season, is_home), sub in contexts.groupby(["season", "is_home"]):
+      side = "home" if is_home else "away"
+      policy = policies[f"{season}_{side}_{role}"]
+      optimal[sub.index.to_numpy(dtype=int)] = policy[
+        sub["inning_idx"].to_numpy(dtype=int),
+        sub["margin_idx"].to_numpy(dtype=int),
+        :, :, 1:3, 0]
+    optimal -= 1
+    if np.any((optimal < 0) | (optimal >= len(THRESHOLDS))):
+      raise ValueError("Heatmap contexts must have an ordinary threshold strategy")
+    # Calculate league and state aggression for every posterior draw
     posterior = plot_posteriors[role]
-    league = np.asarray(posterior["league"]).mean()
-    count = np.asarray(posterior["count_aggression"]).mean(axis=(0, 1))
-    bases = np.asarray(posterior["bases_aggression"]).mean(axis=(0, 1))
-    outs = np.asarray(posterior["outs_aggression"]).mean(axis=(0, 1))
-    remaining = np.asarray(posterior["remaining_aggression"]).mean(axis=(0, 1))
+    beta = np.asarray(posterior["beta"]).reshape(-1, 1)
+    league = np.asarray(posterior["league"]).reshape(-1, 1)
+    count_aggression = np.asarray(posterior["count_aggression"]).reshape(-1, 12)
+    bases_aggression = np.asarray(posterior["bases_aggression"]).reshape(-1, 8)
+    outs_aggression = np.asarray(posterior["outs_aggression"]).reshape(-1, 3)
+    remaining_aggression = np.asarray(posterior["remaining_aggression"]).reshape(-1, 2)
+    midpoint = (len(THRESHOLDS) - 1) / 2
+    optimal_aggression = midpoint + beta * (np.arange(len(THRESHOLDS))[None, :] - midpoint) + league
     league_state_grids[role] = {}
     for challenges in [2, 1]:
-      grid = np.array([
-        [aggression_step * (league + count[c] + bases[b] + outs[o] + remaining[challenges - 1]) for c in range(12)]
-        for o in range(3) for b in range(8)
-      ])
+      grid = np.empty((24, 12))
+      for state24 in range(24):
+        outs = state24 // 8
+        bases = state24 % 8
+        for count in range(12):
+          # Weight optimal strategies using the same contexts for every square
+          weights = np.bincount(optimal[:, state24, count, challenges - 1],
+                                weights=context_weights, minlength=len(THRESHOLDS))
+          aggression = (optimal_aggression + count_aggression[:, count:count + 1] +
+                        bases_aggression[:, bases:bases + 1] + outs_aggression[:, outs:outs + 1] +
+                        remaining_aggression[:, challenges - 1:challenges])
+          effective = get_effective_threshold(aggression)
+          grid[state24, count] = (100 * (THRESHOLDS[None, :] - effective) @ weights).mean()
       league_state_grids[role][challenges] = grid
   # Use one symmetric color scale for both roles and challenge levels
-  vmax = max(np.abs(grid).max() for grids in league_state_grids.values() for grid in grids.values())
+  vmax = max(max(np.abs(grid).max() for grids in league_state_grids.values() for grid in grids.values()), 1e-6)
   norm = TwoSlopeNorm(vmin=-vmax, vcenter=0, vmax=vmax)
   cmap = plt.get_cmap("bwr")
   # Plot league aggression heatmaps
@@ -731,7 +828,7 @@ if __name__ == "__main__":
     # Add shared vertical colorbar
     cax = fig.add_axes([0.90, 0.06, 0.022, 0.79])
     cbar = fig.colorbar(im, cax=cax, orientation="vertical")
-    cbar.set_label("Aggression Relative to Optimal (percentage points)", fontsize=11, labelpad=10)
+    cbar.set_label("Mean Threshold Decrease (percentage points)", fontsize=11, labelpad=10)
     cbar.ax.tick_params(labelsize=10)
     # Save figure
     plt.savefig(f"{FILE_PATH}figures/{role}_league_aggression.png", dpi=300, bbox_inches="tight", facecolor="white")

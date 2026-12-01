@@ -89,7 +89,7 @@ def plot_player(player_name, player_position, max_alpha=0.5, savefig=False):
   title_x = (fig.subplotpars.left + fig.subplotpars.right) / 2
   fig.suptitle(f"{player_name} ({player_position.title()})", fontsize=22, fontweight="bold", x=title_x, y=0.97)
   fig.text(title_x, 0.92, f"Vision: {vision_mu:.2f}\" ± {vision_sd:.2f}\" ({vision_percentile} Percentile)", ha="center", fontsize=12)
-  fig.text(title_x, 0.895, f"Aggression: {aggression_mu:+.1f}% ± {aggression_sd:.1f}% ({aggression_percentile} Percentile)", ha="center", fontsize=12)
+  fig.text(title_x, 0.895, f"Aggression: {aggression_mu:+.1f} ± {aggression_sd:.1f} pp ({aggression_percentile} Percentile)", ha="center", fontsize=12)
   fig.text(title_x, 0.870, f"Challenge Rate: {100 * challenge_rate:.1f}% Actual | {format_rate_interval(challenge_interval)} Optimal", ha="center", fontsize=12)
   fig.text(title_x, 0.845, f"Overturn Rate: {100 * overturn_rate:.1f}% Actual | {format_rate_interval(overturn_interval)} Optimal", ha="center", fontsize=12)
   fig.text(title_x, 0.820, f"Wins Added: {wp_added:.2f} Actual | {wins_interval[0]:.2f}–{wins_interval[1]:.2f} Optimal", ha="center", fontsize=12)

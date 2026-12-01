@@ -56,7 +56,8 @@ def predict_learned(row_indices, role, average=False):
   bases = sub["bases_idx"].to_numpy(dtype=int)
   outs = sub["outs"].to_numpy(dtype=int)
   remaining = sub["challenges_remaining"].to_numpy(dtype=int) - 1
-  optimal = sub["default_policy_index"].to_numpy(dtype=float)
+  optimal = sub["default_policy_index"].to_numpy(dtype=float) - 1
+  midpoint = (n_strategies - 1) / 2
   predictions = np.zeros(len(sub), dtype=float)
   n_draws = len(samples["league"])
   for d in range(n_draws):
@@ -72,7 +73,7 @@ def predict_learned(row_indices, role, average=False):
         samples["vision_mean_latent"][d] +
         samples["vision_sd_latent"][d] * samples["vision_raw"][d][player])
     # Calculate league and state aggression
-    aggression = (optimal + samples["league"][d] +
+    aggression = (midpoint + samples["beta"][d] * (optimal - midpoint) + samples["league"][d] +
                   samples["count_aggression"][d][count] +
                   samples["bases_aggression"][d][bases] +
                   samples["outs_aggression"][d][outs] +
@@ -101,7 +102,10 @@ def predict_optimal(row_indices, role, strategy_indices, average=False):
     prior = player_values[:, 1]
   vision_index = physical_to_index(vision, vision_grid)
   prior_index = physical_to_index(prior, prior_grid)
-  strategy_weights = np.eye(n_strategies)[np.asarray(strategy_indices, dtype=int)]
+  strategy_indices = np.asarray(strategy_indices, dtype=int)
+  if np.any((strategy_indices < 1) | (strategy_indices > n_strategies)):
+    raise ValueError("Optimal predictions require an ordinary threshold strategy")
+  strategy_weights = np.eye(n_strategies)[strategy_indices - 1]
   return interpolate_challenge_probs(q, vision_index, prior_index, strategy_weights)
 
 
@@ -315,7 +319,7 @@ if __name__ == "__main__":
                   "is_challenge", "possible_success"]
   n_visions = len(batter_visions)
   n_priors = len(batter_priors)
-  n_strategies = len(thresholds)
+  n_strategies = len(thresholds) - 1
   # Read called pitch metadata
   plays = pd.read_csv(f"{FILE_PATH}data/pbp_called.csv", usecols=play_columns)
   # Restrict to eligible batter and catcher challenge opportunities
@@ -351,10 +355,9 @@ if __name__ == "__main__":
     if np.any(indices < 0):
       raise ValueError("Some evaluation pitches are missing from challenge_probs.npz")
     probs = data["probs"]
-    if probs.shape[1:] != (n_visions, n_priors, n_strategies - 1):
+    if probs.shape[1:] != (n_visions, n_priors, n_strategies):
       raise ValueError("Saved challenge probability dimensions do not match")
-    q_all = np.zeros((len(plays), n_visions, n_priors, n_strategies), dtype=np.float32)
-    q_all[:, :, :, 1:] = probs[indices]
+    q_all = np.ascontiguousarray(probs[indices])
   plays["season"] = np.where(plays["game_type"] == "R", "regular", "playoffs")
   plays["side"] = np.where(plays["is_home"], "home", "away")
   plays["inning_idx"] = np.minimum(plays["inning"], max_innings).astype(int) - 1
@@ -381,6 +384,8 @@ if __name__ == "__main__":
           sub["challenges_remaining"].to_numpy(dtype=int),
           0]
   plays["default_policy_index"] = plays["default_policy_index"].astype(int)
+  if not plays["default_policy_index"].between(1, n_strategies).all():
+    raise ValueError("Evaluation pitches must have an ordinary threshold strategy")
   plays["default_optimal_threshold"] = thresholds[plays["default_policy_index"]]
   # Construct posterior player and actual team indices
   plays["posterior_player_index"] = -1
@@ -401,7 +406,7 @@ if __name__ == "__main__":
   # Extract posterior draws needed for learned predictions
   posterior_samples = {}
   sample_names = ["vision_mean_latent", "vision_sd_latent", "vision_raw", "prior_weight",
-                  "league", "count_aggression", "bases_aggression", "outs_aggression",
+                  "beta", "league", "count_aggression", "bases_aggression", "outs_aggression",
                   "remaining_aggression", "player_aggression", "team_aggression"]
   for role in ["batter", "catcher"]:
     posterior = posteriors[role]

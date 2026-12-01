@@ -13,7 +13,7 @@ CATCHER_VISIONS = np.linspace(2.4, 1.2, 8)
 BATTER_VISIONS = np.linspace(3.6, 1.5, 8)
 CATCHER_PRIORS = np.linspace(0.50, 0.51, 2)
 BATTER_PRIORS = np.linspace(0.50, 0.51, 2)
-THRESHOLDS = np.linspace(1.0, 0.05, 11)[1:]
+THRESHOLDS = np.linspace(0.95, 0.05, 10)
 
 # Strike zone and spatial grid (feet)
 BALL_RADIUS = 1.45 / 12
@@ -45,9 +45,9 @@ VISION_HYPERS = {
 
 # Aggression prior standard deviations
 AGGRESSION_SDS = {
-  "batter": {"league": 1.0, "count": 0.5, "bases": 0.4,
+  "batter": {"beta": 0.5, "league": 1.0, "count": 0.5, "bases": 0.4,
              "outs": 0.4, "challenges": 0.25, "player": 0.4, "team": 1.0},
-  "catcher": {"league": 1.0, "count": 0.35, "bases": 0.4,
+  "catcher": {"beta": 0.5, "league": 1.0, "count": 0.35, "bases": 0.4,
               "outs": 0.4, "challenges": 0.25, "player": 0.4, "team": 1.0}
 }
 
