@@ -1,0 +1,11 @@
+# Large generated data and posterior traces
+/data/pbp_clean.csv
+/data/pbp_called.csv
+/data/challenge_evaluation.csv
+/data/challenge_probs.npz
+/data/optimal_thresholds.npz
+/distributions/*_parameters.nc
+
+# Python caches
+__pycache__/
+*.py[cod]
