@@ -274,6 +274,11 @@ def optimize_thresholds(catcher_player_transitions, batter_player_transitions, c
   return results
 
 
+# Define inning suffix
+def inning_suffix(inning):
+  return "th" if 10 <= inning % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(inning % 10, "th")
+
+
 if __name__ == "__main__":
   os.makedirs(f"{FILE_PATH}data", exist_ok=True)
   os.makedirs(f"{FILE_PATH}figures", exist_ok=True)
@@ -314,67 +319,66 @@ if __name__ == "__main__":
                       max_score_margin=max_score_margin,
                       abs_challenges=abs_challenges)
 
-  # Define game situation
-  TEAM_SIDE = "home"
-  INNING = 6
-  OUTS = 2
   # Load saved optimal policies
   with np.load(f"{FILE_PATH}data/optimal_thresholds.npz") as data:
     thresholds = data["thresholds"]
     max_score_margin = int(data["max_score_margin"])
-    policies = {role: data[f"regular_{TEAM_SIDE}_{role}_policy"] for role in ["batter", "catcher"]}
+    policies = {
+      team_side: {role: data[f"regular_{team_side}_{role}_policy"] for role in ["batter", "catcher"]}
+      for team_side in ["home", "away"]
+    }
     players = {role: data[f"{role}_players"][0] for role in ["batter", "catcher"]}
   # Define row and column labels
-  base_labels = ["Bases Empty", "1st", "2nd", "1st & 2nd",
-                 "3rd", "1st & 3rd", "2nd & 3rd", "Bases Loaded"]
+  base_labels = ["Bases Empty", "1st", "2nd", "1st & 2nd", "3rd", "1st & 3rd", "2nd & 3rd", "Bases Loaded"]
   count_labels = [f"{balls}-{strikes}" for balls in range(4) for strikes in range(3)]
   # Define consistent strategy colors
   cmap = plt.get_cmap("bwr")
   strategy_colors = [cmap(i / (len(thresholds) - 1)) for i in range(len(thresholds))]
-  # Define inning suffix
-  suffix = "th" if 10 <= INNING % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(INNING % 10, "th")
+  # Create output folders
+  for team_side in ["home", "away"]:
+    os.makedirs(f"{FILE_PATH}figures/thresholds/{team_side}", exist_ok=True)
   # Plot optimal threshold tables
-  for role in ["batter", "catcher"]:
-    policy = policies[role]
-    vision, prior = players[role][:2]
-    half = ("Bot" if TEAM_SIDE == "home" else "Top") if role == "batter" else ("Top" if TEAM_SIDE == "home" else "Bot")
-    fig, axes = plt.subplots(2, 1, figsize=(14, 10))
-    fig.subplots_adjust(top=0.87, bottom=0.05, left=0.16, right=0.96, hspace=0.16)
-    title_x = (fig.subplotpars.left + fig.subplotpars.right) / 2
-    fig.suptitle(f"{role.title()} Thresholds for {half} {INNING}{suffix}, Tie Game, {OUTS} Out{'s' if OUTS != 1 else ''}",
-                 fontsize=17, x=title_x, y=0.98)
-    fig.text(title_x, 0.94, f'{vision:.1f}" Vision, {prior:.1f} Prior Weighting',
-             ha="center", va="center", fontsize=14)
-    for ax, challenges in zip(axes, [2, 1]):
-      # Extract optimal strategy indices for all baserunner and count states
-      grid = np.array([[policy[INNING - 1, max_score_margin, 8 * OUTS + bases, count, challenges, 0]
-                        for count in range(12)] for bases in range(8)], dtype=int)
-      # Construct cell text and colors
-      cell_text = [["None" if action == 0 else f"{100 * thresholds[action]:.0f}%"
-                    for action in row] for row in grid]
-      cell_colors = [[strategy_colors[action] for action in row] for row in grid]
-      # Create table
-      ax.axis("off")
-      ax.set_title(f"{challenges} Challenge{'s' if challenges != 1 else ''} Remaining", fontsize=14, pad=4)
-      table = ax.table(cellText=cell_text, rowLabels=base_labels, colLabels=count_labels,
-                       cellColours=cell_colors, cellLoc="center", rowLoc="center",
-                       colWidths=[0.066] * 12, bbox=[0, 0, 1, 0.97])
-      # Format table
-      table.auto_set_font_size(False)
-      table.set_fontsize(10)
-      for (row, col), cell in table.get_celld().items():
-        cell.set_edgecolor("black")
-        cell.set_linewidth(0.7)
-        cell.get_text().set_weight("bold")
-        if row == 0 or col == -1:
-          cell.set_facecolor("white")
-          cell.get_text().set_color("black")
-        else:
-          r, g, b, a = cell.get_facecolor()
-          brightness = 0.299 * r + 0.587 * g + 0.114 * b
-          cell.get_text().set_color("white" if brightness < 0.55 else "black")
-    # Save figure
-    plt.savefig(f"{FILE_PATH}figures/avg_{role}_thresholds.png", dpi=300,
-                bbox_inches="tight", facecolor="white")
-    plt.show()
-    plt.close()
+  for team_side in ["home", "away"]:
+    for inning in tqdm(range(1, 11)):
+      suffix = inning_suffix(inning)
+      for role in ["batter", "catcher"]:
+        policy = policies[team_side][role]
+        vision, prior = players[role][:2]
+        half = ("Bot" if team_side == "home" else "Top") if role == "batter" else ("Top" if team_side == "home" else "Bot")
+        fig, axes = plt.subplots(2, 3, figsize=(26, 9.5))
+        fig.subplots_adjust(top=0.87, bottom=0.04, left=0.025, right=0.975, hspace=0.18, wspace=0.08)
+        title_x = (fig.subplotpars.left + fig.subplotpars.right) / 2
+        fig.suptitle(f"{role.title()} Thresholds for {half} {inning}{suffix}", fontsize=17, x=title_x, y=0.98)
+        fig.text(title_x, 0.935, f'{vision:.1f}" Vision, {prior:.1f} Prior Weighting', ha="center", va="center", fontsize=14)
+        for row, challenges in enumerate([2, 1]):
+          for col, outs in enumerate([0, 1, 2]):
+            ax = axes[row, col]
+            # Extract optimal strategy indices for all baserunner and count states
+            grid = np.array([[policy[inning - 1, max_score_margin, 8 * outs + bases, count, challenges, 0] for count in range(12)] for bases in range(8)], dtype=int)
+            # Construct cell text and colors including baserunner labels
+            cell_text = [[base_labels[b]] + ["None" if action == 0 else f"{100 * thresholds[action]:.0f}%" for action in grid[b]] for b in range(8)]
+            cell_colors = [["white"] + [strategy_colors[action] for action in grid[b]] for b in range(8)]
+            # Create table
+            ax.axis("off")
+            ax.set_title(f"{challenges} Challenge{'s' if challenges != 1 else ''}, {outs} Out{'s' if outs != 1 else ''}", fontsize=14, pad=8)
+            table = ax.table(cellText=cell_text, colLabels=[""] + count_labels, cellColours=cell_colors, cellLoc="center", colWidths=[0.20] + [0.80 / 12] * 12, bbox=[0, 0, 1, 1])
+            # Format table
+            table.auto_set_font_size(False)
+            table.set_fontsize(10)
+            for (table_row, table_col), cell in table.get_celld().items():
+              cell.set_edgecolor("black")
+              cell.set_linewidth(0.7)
+              cell.get_text().set_weight("bold")
+              if table_row == 0 or table_col == 0:
+                cell.set_facecolor("white")
+                cell.get_text().set_color("black")
+              else:
+                r, g, b, a = cell.get_facecolor()
+                brightness = 0.299 * r + 0.587 * g + 0.114 * b
+                cell.get_text().set_color("white" if brightness < 0.55 else "black")
+            # Remove empty upper-left cell border
+            table[(0, 0)].visible_edges = ""
+        # Save figure
+        plt.savefig(f"{FILE_PATH}figures/thresholds/{team_side}/{role}_thresholds_{inning:02d}.png", dpi=300, bbox_inches="tight", facecolor="white")
+        plt.close()
+  print("Saved threshold figures for innings 01-10, both roles, and both home/away sides.")
