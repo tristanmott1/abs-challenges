@@ -1,0 +1,35 @@
+Your poster will be graded according to the following rubric:
+Poster Elements (8 pts possible)
+
+Poster contains problem statement, methodology, results, and a link to the code in a public repository (8 pts)
+One of the above elements is missing (6.4 pts)
+Two of the above elements are missing (4.8 pts)
+Three of the above elements are missing (3.2 pts)
+None of the required elements are present (1.6 pts)
+No attempt (0 pts)
+Poster Design (4 pts possible)
+
+Poster is readable, visually pleasing, and required elements are easily identifiable (4 pts)
+Poster is text-heavy but contains all required elements (3 pts)
+Required elements are not easily identifiable (2 pts)
+An attempt was made at a poster (1 pt)
+No attempt (0 pts)
+Presentation (4 pts possible)
+
+Confident, professional and well-timed (4 pts)
+One of the above elements is missing (3 pts)
+Two of the above elements are missing (2 pts)
+Attempt at a presentation (1 pt)
+No attempt (0 pts)
+Code Repository (4 pts possible)
+
+Repository is public, well-organized, and contains a detailed README file. Code is documented (4 pts)
+Repository is hard to navigate without the README file (3 pts)
+README file is not sufficiently detailed (2 pts)
+Code is not documented (1 pt)
+No attempt (0 pts)
+You may use this template: TPM-Template-36x48.pptx  Download 
+
+ 
+
+Upload the required file.

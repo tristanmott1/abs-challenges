@@ -473,7 +473,7 @@ if __name__ == "__main__":
     success = 100 * np.sum(pitch_probs * successes) / np.sum(pitch_probs)
     challenge_stats[threshold] = (rate, success)
   # Plot challenge probabilities
-  fig, axes = plt.subplots(2, 2, figsize=(9, 10), sharex=True, sharey=True, constrained_layout=True)
+  fig, axes = plt.subplots(1, 4, figsize=(18, 6), sharex=True, sharey=True, constrained_layout=True)
   fig.suptitle("Batter Challenge Probability for Called Strike Locations\n(Vision = 2.5\", Prior = 0.5)", fontsize=16)
   fig.supxlabel("Horizontal Location (ft)")
   fig.supylabel("Vertical Location (ft)")
@@ -528,7 +528,7 @@ if __name__ == "__main__":
     success = 100 * np.sum(pitch_probs * successes) / np.sum(pitch_probs)
     challenge_stats[threshold] = (rate, success)
   # Plot challenge probabilities
-  fig, axes = plt.subplots(2, 2, figsize=(9, 10), sharex=True, sharey=True, constrained_layout=True)
+  fig, axes = plt.subplots(1, 4, figsize=(18, 6), sharex=True, sharey=True, constrained_layout=True)
   fig.suptitle(f"Catcher Challenge Probability for Called Ball Locations\n(Vision = {VISION_ERROR:g}\", Prior = {PRIOR_WEIGHT:g})", fontsize=16)
   fig.supxlabel("Horizontal Location (ft)")
   fig.supylabel("Vertical Location (ft)")

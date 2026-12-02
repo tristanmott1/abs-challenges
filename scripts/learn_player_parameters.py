@@ -635,6 +635,67 @@ if __name__ == "__main__":
     plt.show()
     plt.close()
 
+  # Calculate calibration statistics
+  calibration_results = {}
+  for split, calibration_df in calibration_dfs.items():
+    # Sort batter and catcher observations together by predicted challenge probability
+    sub = calibration_df.sort_values("predicted_challenge_prob")
+    preds = sub["predicted_challenge_prob"].to_numpy()
+    actuals = sub["is_challenge"].to_numpy()
+    # Divide observations into approximately equal-sized groups
+    numgroups = max(1, round(len(preds) / GROUP_SIZE))
+    groups = np.array_split(np.arange(len(preds)), numgroups)
+    predicted, actual, lower_confidence, upper_confidence = [], [], [], []
+    for rows in groups:
+      group_preds = preds[rows]
+      group_actuals = actuals[rows]
+      predicted.append(group_preds.mean())
+      actual.append(group_actuals.mean())
+      lower, upper = get_calibration_interval(group_preds, CONFIDENCE)
+      lower_confidence.append(lower)
+      upper_confidence.append(upper)
+    predicted = np.array(predicted)
+    actual = np.array(actual)
+    lower_confidence = np.array(lower_confidence)
+    upper_confidence = np.array(upper_confidence)
+    # Calculate percentage of groups within the predictive interval
+    pct_in_interval = int(np.round(100 * np.mean((actual >= lower_confidence) & (actual <= upper_confidence))))
+    calibration_results[split] = {
+      "predicted": predicted,
+      "actual": actual,
+      "lower": lower_confidence,
+      "upper": upper_confidence,
+      "pct_in_interval": pct_in_interval
+    }
+  # Define consistent axis limits across training and test panels
+  vmax = min(1, 1.05 * max(calibration_results[split][key].max() for split in ["training", "test"] for key in ["predicted", "actual", "upper"]))
+  # Plot training and test calibration
+  fig, axes = plt.subplots(1, 2, figsize=(12, 6), constrained_layout=True)
+  fig.suptitle("Challenge Probability Calibration", fontsize=16)
+  for split, ax in zip(["training", "test"], axes):
+    results = calibration_results[split]
+    predicted = results["predicted"]
+    actual = results["actual"]
+    lower_confidence = results["lower"]
+    upper_confidence = results["upper"]
+    pct_in_interval = results["pct_in_interval"]
+    # Plot calibration
+    ax.fill_between(predicted, lower_confidence, upper_confidence, alpha=0.2, color="blue", zorder=1, label=f"{CONFIDENCE:.0%} Predictive Interval")
+    ax.plot([0, vmax], [0, vmax], "b-", zorder=2)
+    ax.plot(predicted, actual, "k.", zorder=3, alpha=0.7, markersize=5, label=f"~{GROUP_SIZE} Samples")
+    ax.set_xlabel("Predicted Challenge Rate")
+    ax.set_ylabel("Actual Challenge Rate")
+    ax.set_title(f"{split.title()}\n({pct_in_interval}% in Interval)")
+    ax.set_xlim(0, vmax)
+    ax.set_ylim(0, vmax)
+    ax.set_aspect("equal")
+    ax.xaxis.set_major_formatter(PercentFormatter(1))
+    ax.yaxis.set_major_formatter(PercentFormatter(1))
+    ax.legend(loc="upper left")
+  plt.savefig(f"{FILE_PATH}figures/combined_challenge_calibration.png", dpi=300, bbox_inches="tight", facecolor="white")
+  plt.show()
+  plt.close()
+
   # Load player metadata and parameter grids
   with np.load(f"{FILE_PATH}distributions/player_parameters.npz", allow_pickle=True) as data:
     learned = {key: data[key] for key in data.files}
